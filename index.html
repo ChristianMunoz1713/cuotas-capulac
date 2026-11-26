@@ -36,6 +36,18 @@
   <dialog id="modal"><div id="modalBody"></div></dialog>
   <div id="toast" class="toast" hidden></div>
 
+  <script>
+    // Si el navegador es demasiado antiguo para la app, mostrar cómo resolverlo en vez de una pantalla en blanco
+    setTimeout(function () {
+      if (window.__appLista) return;
+      var v = document.getElementById('view');
+      if (!v) return;
+      v.innerHTML = '<section class="card login"><h2>No se pudo abrir la app</h2>' +
+        '<p>Tu navegador es muy antiguo o no es compatible.</p>' +
+        '<p><b>Qué hacer:</b><br>1. Si abriste el enlace desde WhatsApp, toca el menú ⋮ y elige <b>Abrir en Chrome</b> (o en Safari en iPhone).<br>' +
+        '2. Actualiza Google Chrome desde Play Store (o iOS en iPhone) y vuelve a abrir el enlace.</p></section>';
+    }, 6000);
+  </script>
   <script src="config.js"></script>
   <script src="xlsx-lite.js"></script>
   <script src="app.js"></script>

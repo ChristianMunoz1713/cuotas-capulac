@@ -29,7 +29,7 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString
 const hoy = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const periodoActual = () => hoy().slice(0, 7);
 const money = n => new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(n || 0);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fechaTxt = iso => { if (!iso) return ''; const [y, m, d] = iso.split('-'); return `${d}/${m}/${y}`; };
 const periodoTxt = p => { const [y, m] = p.split('-'); return `${MESES[+m - 1]} ${y}`; };
 const periodoCorto = p => { const [y, m] = p.split('-'); return `${MES_C[+m - 1]} ${y}`; };
@@ -75,17 +75,114 @@ let sesion = (() => {
   } catch { return null; }
 })();
 
+/* PBKDF2-HMAC-SHA256 en JavaScript puro: respaldo para navegadores sin crypto.subtle
+   (por ejemplo, algunos navegadores integrados en apps o teléfonos antiguos). */
+const SHA_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const SHA_H0 = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+
+function shaComprimir(h, w) {
+  for (let i = 16; i < 64; i++) {
+    const x = w[i - 15], y = w[i - 2];
+    const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+    const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+  }
+  let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+  for (let i = 0; i < 64; i++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const t1 = (k + S1 + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i]) | 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const t2 = (S0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    k = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+}
+
+// SHA-256 de "datos" continuando desde un estado que ya procesó "prefijo" bytes
+function shaContinuar(estado, datos, prefijo) {
+  const h = new Uint32Array(estado), w = new Uint32Array(64);
+  const n = ((datos.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(n);
+  buf.set(datos); buf[datos.length] = 0x80;
+  const bits = (prefijo + datos.length) * 8;
+  buf[n - 4] = bits >>> 24; buf[n - 3] = (bits >>> 16) & 255; buf[n - 2] = (bits >>> 8) & 255; buf[n - 1] = bits & 255;
+  for (let o = 0; o < n; o += 64) {
+    for (let i = 0; i < 16; i++) w[i] = (buf[o + 4 * i] << 24) | (buf[o + 4 * i + 1] << 16) | (buf[o + 4 * i + 2] << 8) | buf[o + 4 * i + 3];
+    shaComprimir(h, w);
+  }
+  return h;
+}
+function shaPalabrasABytes(h) {
+  const b = new Uint8Array(32);
+  for (let i = 0; i < 8; i++) { b[4 * i] = h[i] >>> 24; b[4 * i + 1] = (h[i] >>> 16) & 255; b[4 * i + 2] = (h[i] >>> 8) & 255; b[4 * i + 3] = h[i] & 255; }
+  return b;
+}
+
+function pbkdf2Js(clave, sal, iteraciones) {
+  const k = clave.length > 64 ? shaPalabrasABytes(shaContinuar(SHA_H0, clave, 0)) : clave;
+  const ip = new Uint8Array(64), op = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) { const b = i < k.length ? k[i] : 0; ip[i] = b ^ 0x36; op[i] = b ^ 0x5c; }
+  const w = new Uint32Array(64);
+  const estado = bloque => {
+    const h = new Uint32Array(SHA_H0);
+    for (let i = 0; i < 16; i++) w[i] = (bloque[4 * i] << 24) | (bloque[4 * i + 1] << 16) | (bloque[4 * i + 2] << 8) | bloque[4 * i + 3];
+    shaComprimir(h, w);
+    return h;
+  };
+  const hI = estado(ip), hO = estado(op);
+  const msg = new Uint8Array(sal.length + 4);
+  msg.set(sal); msg[sal.length + 3] = 1;
+  const u = new Uint32Array(shaContinuar(hO, shaPalabrasABytes(shaContinuar(hI, msg, 64)), 64));
+  const t = new Uint32Array(u), h = new Uint32Array(8);
+  // HMAC de un mensaje de 32 bytes: un solo bloque interno y uno externo por iteración
+  const hmacBloque = (base, datos) => {
+    h.set(base);
+    for (let i = 0; i < 8; i++) w[i] = datos[i];
+    w[8] = 0x80000000; w.fill(0, 9, 15); w[15] = 768;
+    shaComprimir(h, w);
+  };
+  for (let n = 1; n < iteraciones; n++) {
+    hmacBloque(hI, u); u.set(h);
+    hmacBloque(hO, u); u.set(h);
+    for (let j = 0; j < 8; j++) t[j] ^= u[j];
+  }
+  return shaPalabrasABytes(t);
+}
+
+const utf8 = t => (window.TextEncoder ? new TextEncoder().encode(t) : Uint8Array.from(unescape(encodeURIComponent(t)), ch => ch.charCodeAt(0)));
+const aBase64 = bytes => btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''));
+
+async function hashClave(clave, sal) {
+  if (window.crypto && crypto.subtle && window.isSecureContext !== false) {
+    try {
+      const llave = await crypto.subtle.importKey('raw', utf8(clave), 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: utf8(sal), iterations: 150000 }, llave, 256);
+      return aBase64(new Uint8Array(bits));
+    } catch (e) { /* algunos navegadores integrados no lo permiten: se usa la versión en JavaScript */ }
+  }
+  return aBase64(pbkdf2Js(utf8(clave), utf8(sal), 150000));
+}
+
 async function verificarCredenciales(usuario, clave) {
-  const u = USUARIOS.find(x => x.usuario === String(usuario).trim().toLowerCase());
-  const sal = new TextEncoder().encode(u ? u.sal : 'sin-usuario'); // la sal se usa como texto UTF-8
-  const llave = await crypto.subtle.importKey('raw', new TextEncoder().encode(clave), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: sal, iterations: 150000 }, llave, 256);
-  const hash = btoa(String.fromCharCode(...new Uint8Array(bits)));
-  return u && hash === u.hash ? u : null;
+  const u = USUARIOS.find(x => x.usuario === String(usuario).replace(/\s+/g, '').toLowerCase());
+  if (!u) return null;
+  if (await hashClave(clave, u.sal) === u.hash) return u;
+  // el teclado del teléfono a veces agrega un espacio al final
+  if (clave.trim() !== clave && await hashClave(clave.trim(), u.sal) === u.hash) return u;
+  return null;
 }
 
 // Solo el administrador modifica; con Google Sheets además necesita su sesión en el servidor.
-const puedeEditar = () => sesion?.rol === 'admin' && modo() !== 'invitado';
+const puedeEditar = () => !!sesion && sesion.rol === 'admin' && modo() !== 'invitado';
 ls.del('cuotas-admin-key'); // clave de la versión anterior
 
 /* ---------- base de datos ---------- */
@@ -125,7 +222,7 @@ let idx = {};
 function reindex() {
   idx = { pagos: {}, casa: {} };
   for (const c of db.casas) idx.casa[c.id] = c;
-  for (const p of db.pagos) (idx.pagos[p.casaId + '|' + p.periodo] ||= []).push(p);
+  for (const p of db.pagos) (idx.pagos[p.casaId + '|' + p.periodo] = idx.pagos[p.casaId + '|' + p.periodo] || []).push(p);
 }
 function guardar() {
   db.casas.sort(ordenCasa);
@@ -247,7 +344,7 @@ const pagadoDe = (casaId, per) => pagosDe(casaId, per).reduce((s, p) => s + p.mo
 /* Ocupación: casa.desocupada guarda los rangos en que la casa estuvo deshabitada,
    ej. "2026-03:2026-06,2026-10:" (el último sin fin = sigue deshabitada). */
 function rangosDesocupada(c) {
-  return (c?.desocupada || '').split(',').filter(Boolean).map(r => { const [desde, hasta] = r.split(':'); return { desde, hasta: hasta || '' }; });
+  return ((c && c.desocupada) || '').split(',').filter(Boolean).map(r => { const [desde, hasta] = r.split(':'); return { desde, hasta: hasta || '' }; });
 }
 const deshabitadaDesde = c => (rangosDesocupada(c).find(r => !r.hasta) || {}).desde || '';
 const deshabitadaEn = (c, per) => rangosDesocupada(c).some(r => per >= r.desde && (!r.hasta || per <= r.hasta));
@@ -316,7 +413,7 @@ const saldo = () => db.config.saldoInicial + totIngresos() - totGastos();
 function movimientos() {
   const m = [
     ...db.pagos.map(p => ({ tipo: 'Ingreso', fecha: p.fecha, ts: p.ts, monto: p.monto, ref: p,
-      concepto: `Cuota ${periodoTxt(p.periodo)} — Casa ${idx.casa[p.casaId]?.num ?? '?'}` })),
+      concepto: `Cuota ${periodoTxt(p.periodo)} — Casa ${(idx.casa[p.casaId] || {}).num || '?'}` })),
     ...db.gastos.map(g => ({ tipo: 'Gasto', fecha: g.fecha, ts: g.ts, monto: g.monto, ref: g, concepto: g.concepto })),
   ];
   m.sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.ts - b.ts));
@@ -612,7 +709,7 @@ function vGastos() {
   const gastos = db.gastos.filter(g => !q || g.concepto.toLowerCase().includes(q) || (g.categoria || '').toLowerCase().includes(q))
     .sort((a, b) => b.fecha.localeCompare(a.fecha) || b.ts - a.ts);
   const grupos = {};
-  for (const g of gastos) (grupos[g.fecha.slice(0, 7)] ||= []).push(g);
+  for (const g of gastos) (grupos[g.fecha.slice(0, 7)] = grupos[g.fecha.slice(0, 7)] || []).push(g);
   return `
   <section class="hero small-hero">
     <div class="hero-lbl">Total de gastos</div>
@@ -786,8 +883,16 @@ function vAjustes() {
 
 /* ---------- modales ---------- */
 const modal = $('#modal');
-function abrirModal(html) { $('#modalBody').innerHTML = html; if (!modal.open) modal.showModal(); }
-function cerrarModal() { if (modal.open) modal.close(); }
+const conDialog = typeof modal.showModal === 'function';
+function abrirModal(html) {
+  $('#modalBody').innerHTML = html;
+  if (conDialog) { if (!modal.open) modal.showModal(); return; }
+  modal.setAttribute('open', ''); modal.classList.add('dlg-alt'); document.body.classList.add('con-modal');
+}
+function cerrarModal() {
+  if (conDialog) { if (modal.open) modal.close(); return; }
+  modal.removeAttribute('open'); document.body.classList.remove('con-modal');
+}
 modal.addEventListener('click', e => { if (e.target === modal) cerrarModal(); });
 
 function modalPago(casaId, preselPer) {
@@ -864,7 +969,9 @@ function modalPago(casaId, preselPer) {
 /* ---------- comprobantes ---------- */
 // Reduce la foto (máx. 1400 px, JPEG) para que suba y cargue rápido
 async function comprimirImagen(archivo, max = 1400, calidad = 0.72) {
-  const bmp = await createImageBitmap(archivo);
+  const bmp = window.createImageBitmap
+    ? await createImageBitmap(archivo)
+    : await new Promise((ok, mal) => { const im = new Image(); im.onload = () => ok(im); im.onerror = mal; im.src = URL.createObjectURL(archivo); });
   const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
@@ -917,12 +1024,12 @@ function modalGasto(id) {
   abrirModal(`
   <form id="formGasto" class="form">
     <h3>${g ? 'Editar gasto' : 'Registrar gasto'}</h3>
-    <label>Concepto<input name="concepto" required value="${esc(g?.concepto)}" placeholder="Ej. Pago de jardinero"></label>
-    <label>Categoría<input name="categoria" list="cats" value="${esc(g?.categoria)}" placeholder="Opcional"></label>
+    <label>Concepto<input name="concepto" required value="${esc((g || {}).concepto)}" placeholder="Ej. Pago de jardinero"></label>
+    <label>Categoría<input name="categoria" list="cats" value="${esc((g || {}).categoria)}" placeholder="Opcional"></label>
     <datalist id="cats">${CATEGORIAS.map(c => `<option value="${c}">`).join('')}</datalist>
-    <label>Monto<input name="monto" type="number" step="0.01" min="0.01" required value="${g?.monto ?? ''}"></label>
-    <label>Fecha<input name="fecha" type="date" required value="${g?.fecha ?? hoy()}"></label>
-    <label>Nota (opcional)<input name="nota" value="${esc(g?.nota)}" placeholder="Proveedor, factura…"></label>
+    <label>Monto<input name="monto" type="number" step="0.01" min="0.01" required value="${g ? g.monto : ''}"></label>
+    <label>Fecha<input name="fecha" type="date" required value="${g ? g.fecha : hoy()}"></label>
+    <label>Nota (opcional)<input name="nota" value="${esc((g || {}).nota)}" placeholder="Proveedor, factura…"></label>
     <div>
       <div class="lbl">Comprobante (foto)</div>
       <div id="fotoGasto" class="foto-box"></div>
@@ -942,7 +1049,7 @@ function modalGasto(id) {
   let foto = null;
   const pintarFoto = async () => {
     const caja = $('#fotoGasto');
-    const actual = foto !== null ? foto : g?.comprobante || '';
+    const actual = foto !== null ? foto : (g && g.comprobante) || '';
     $('#quitarFoto').hidden = !actual;
     if (!actual) { caja.innerHTML = '<span class="muted small">Sin comprobante</span>'; return; }
     caja.innerHTML = '<span class="muted small">Cargando foto…</span>';
@@ -971,7 +1078,7 @@ function modalGasto(id) {
     if (foto) {
       const [, mime, b64] = /^data:([^;]+);base64,(.*)$/.exec(foto);
       ops.push({ tipo: 'foto.guardar', gastoId: gasto.id, mime, data: b64 });
-    } else if (foto === '' && g?.comprobante) ops.push({ tipo: 'foto.quitar', gastoId: gasto.id });
+    } else if (foto === '' && g && g.comprobante) ops.push({ tipo: 'foto.quitar', gastoId: gasto.id });
     if (!ejecutar(ops)) return;
     cerrarModal(); render();
     toast(g ? 'Gasto actualizado' : `Gasto registrado: ${money(data.monto)}`);
@@ -983,11 +1090,11 @@ function modalCasa(id) {
   abrirModal(`
   <form id="formCasa" class="form">
     <h3>${c ? 'Casa ' + esc(c.num) + ' · datos del propietario' : 'Nueva casa'}</h3>
-    <label>Número de casa<input name="num" required value="${esc(c?.num)}" placeholder="Ej. 17A"></label>
-    <label>Nombre del propietario<input name="propietario" value="${esc(c?.propietario)}" autocomplete="off" placeholder="Nombre completo"></label>
-    <label>Teléfono<input name="telefono" type="tel" inputmode="tel" value="${esc(c?.telefono)}" autocomplete="off" placeholder="10 dígitos"></label>
-    <label>Correo electrónico<input name="correo" type="email" value="${esc(c?.correo)}" autocomplete="off" placeholder="Opcional"></label>
-    <label>Notas<input name="notas" value="${esc(c?.notas)}" placeholder="Ej. renta la casa, contacto alterno…"></label>
+    <label>Número de casa<input name="num" required value="${esc((c || {}).num)}" placeholder="Ej. 17A"></label>
+    <label>Nombre del propietario<input name="propietario" value="${esc((c || {}).propietario)}" autocomplete="off" placeholder="Nombre completo"></label>
+    <label>Teléfono<input name="telefono" type="tel" inputmode="tel" value="${esc((c || {}).telefono)}" autocomplete="off" placeholder="10 dígitos"></label>
+    <label>Correo electrónico<input name="correo" type="email" value="${esc((c || {}).correo)}" autocomplete="off" placeholder="Opcional"></label>
+    <label>Notas<input name="notas" value="${esc((c || {}).notas)}" placeholder="Ej. renta la casa, contacto alterno…"></label>
     <p class="muted small">Estos datos solo los ve el administrador; los invitados no pueden consultarlos.</p>
     <div class="modal-actions">
       ${c ? `<button type="button" class="btn btn-danger-soft" data-action="borrarCasa" data-id="${c.id}">Eliminar</button>` : ''}
@@ -999,8 +1106,8 @@ function modalCasa(id) {
     e.preventDefault();
     const f = e.target;
     const numero = f.num.value.trim().toUpperCase().replace(/\s+/g, '');
-    if (db.casas.some(x => x.num === numero && x.id !== c?.id)) return toast(`La casa ${numero} ya existe`);
-    const casa = { desocupada: '', ...c, id: c?.id || uid(), num: numero, propietario: f.propietario.value.trim(), telefono: f.telefono.value.trim(), correo: f.correo.value.trim(), notas: f.notas.value.trim() };
+    if (db.casas.some(x => x.num === numero && x.id !== (c && c.id))) return toast(`La casa ${numero} ya existe`);
+    const casa = { desocupada: '', ...c, id: (c && c.id) || uid(), num: numero, propietario: f.propietario.value.trim(), telefono: f.telefono.value.trim(), correo: f.correo.value.trim(), notas: f.notas.value.trim() };
     if (!ejecutar([{ tipo: 'casa.guardar', casa }])) return;
     cerrarModal(); render(); toast('Casa guardada');
   });
@@ -1095,8 +1202,8 @@ function exportarExcel() {
   const H = t => ({ v: t, s: S.header });
   const D = iso => (iso ? { v: X.dateSerial(iso), s: S.date } : '');
   const M = n => (n || n === 0) ? { v: n, s: S.money } : '';
-  const casaNum = id => idx.casa[id]?.num ?? '?';
-  const prop = id => idx.casa[id]?.propietario ?? '';
+  const casaNum = id => (idx.casa[id] || {}).num || '?';
+  const prop = id => (idx.casa[id] || {}).propietario || '';
 
   const movs = movimientos();
   const trans = {
@@ -1288,10 +1395,14 @@ async function entrar(f) {
   btn.disabled = true; btn.textContent = 'Verificando…'; err.hidden = true;
   const usuario = f.usuario.value, clave = f.clave.value;
   let u = null;
-  try { u = await verificarCredenciales(usuario, clave); } catch { /* navegador sin soporte de cifrado */ }
+  let fallo = null;
+  try { u = await verificarCredenciales(usuario, clave); } catch (e) { fallo = e; }
   if (!u) {
     btn.disabled = false; btn.textContent = 'Entrar';
-    err.textContent = 'Usuario o contraseña incorrectos'; err.hidden = false;
+    err.textContent = fallo
+      ? 'Este navegador no pudo verificar la contraseña. Abre el enlace en Google Chrome actualizado.'
+      : 'Usuario o contraseña incorrectos. Revisa que no haya espacios ni mayúsculas en la contraseña.';
+    err.hidden = false;
     f.clave.value = ''; f.clave.focus();
     return;
   }
@@ -1348,7 +1459,7 @@ const acciones = {
   },
   borrarPago: el => {
     const p = db.pagos.find(x => x.id === el.dataset.id);
-    if (!p || !confirm(`¿Eliminar el pago de ${money(p.monto)} (Casa ${idx.casa[p.casaId]?.num}, ${periodoTxt(p.periodo)})?`)) return;
+    if (!p || !confirm(`¿Eliminar el pago de ${money(p.monto)} (Casa ${(idx.casa[p.casaId] || {}).num}, ${periodoTxt(p.periodo)})?`)) return;
     if (!ejecutar([{ tipo: 'pago.borrar', id: p.id }])) return;
     cerrarModal(); render(); toast('Pago eliminado');
   },
@@ -1479,3 +1590,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.ser
 
 render();
 sincronizar();
+window.__appLista = true;
